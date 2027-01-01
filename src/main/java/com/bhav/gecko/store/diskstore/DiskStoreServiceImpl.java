@@ -263,8 +263,6 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             synchronized (flushLock) {
                 if (memtable.getSizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD) {
                     logger.warn("Flush threshold exceeded (Size: " + memtable.getSizeInBytes() + " bytes) - initiating flush");
-                    logger.info(memtable.toString());
-                    
                     rwLock.writeLock().lock();
                     WriteAheadLog frozenWAL;
                     Memtable frozenMemtable;
