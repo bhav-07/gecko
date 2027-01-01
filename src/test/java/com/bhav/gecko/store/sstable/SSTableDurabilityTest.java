@@ -110,4 +110,11 @@ class SSTableDurabilityTest {
                 "compaction must fail rather than commit a merge that silently lost records");
         loaded.close();
     }
+
+    @Test
+    void recordTimestampIsInMilliseconds() {
+        long before = System.currentTimeMillis();
+        long timestamp = new MemTableRecord("k", "v").getTimestamp();
+        assertTrue(timestamp >= before && timestamp <= System.currentTimeMillis(), "got " + timestamp);
+    }
 }

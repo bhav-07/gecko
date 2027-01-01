@@ -172,8 +172,9 @@ public class MemTableRecord {
         return recordSize;
     }
 
+    /** When this record was written, in milliseconds since the Unix epoch. */
     public long getTimestamp() {
-        return header != null ? header.getTimeStamp() * 1000L : 0; // Convert to milliseconds
+        return header != null ? header.getTimeStamp() : 0;
     }
 
     public boolean isDeleted() {
