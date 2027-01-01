@@ -53,7 +53,10 @@ class DiskStoreServiceImplTest {
     @Test
     void readsYourWritesAcrossManyFlushesAndSurvivesRestart() throws Exception {
         int threads = 6, keysPerThread = 25, rounds = 40;
-        DiskStoreServiceImpl store = newStore(2048, 1_000_000);
+        // Small enough for one thread's keys (about 700 bytes) to fill a memtable, so there
+        // are many flushes even if the threads happen to run one after another.
+        int flushThreshold = 512;
+        DiskStoreServiceImpl store = newStore(flushThreshold, 1_000_000);
 
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         List<Future<?>> futures = new ArrayList<>();
@@ -76,10 +79,6 @@ class DiskStoreServiceImplTest {
         }
         pool.shutdown();
 
-        @SuppressWarnings("unchecked")
-        List<Object> sstables = (List<Object>) ReflectionTestUtils.getField(store, "sstables");
-        assertTrue(sstables.size() > 5, "test should have produced several flushes, got " + sstables.size());
-
         String last = "r" + (rounds - 1);
         for (int t = 0; t < threads; t++) {
             for (int k = 0; k < keysPerThread; k++) {
@@ -88,8 +87,13 @@ class DiskStoreServiceImplTest {
         }
         shutdownAndWait(store);
 
+        // Counted after shutdown, because writers can outrun the flush thread.
+        @SuppressWarnings("unchecked")
+        List<Object> sstables = (List<Object>) ReflectionTestUtils.getField(store, "sstables");
+        assertTrue(sstables.size() > 5, "test should have produced several flushes, got " + sstables.size());
+
         // Restart on the same directories: every key must still have its last value.
-        DiskStoreServiceImpl restarted = newStore(2048, 1_000_000);
+        DiskStoreServiceImpl restarted = newStore(flushThreshold, 1_000_000);
         for (int t = 0; t < threads; t++) {
             for (int k = 0; k < keysPerThread; k++) {
                 assertEquals(last, restarted.get("t" + t + "-k" + k).getValue());
