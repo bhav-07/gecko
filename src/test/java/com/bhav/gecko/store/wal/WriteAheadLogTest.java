@@ -201,13 +201,12 @@ public class WriteAheadLogTest {
         readWal.close();
 
         // We expect record1 to be read successfully.
-        // record2 will fail the checksum validation, so it's skipped.
-        // record3 should be read successfully after record2 is skipped.
-        assertEquals(2, entries.size());
+        // record2 fails its checksum, and replay stops there: its length may be what got
+        // damaged, so nothing after it can be trusted to start on a record boundary.
+        assertEquals(1, entries.size());
         assertEquals("key1", entries.get(0).getRecord().getKey());
-        assertEquals("key3", entries.get(1).getRecord().getKey());
         
-        System.out.println("✅ Passed Scenario: Data Corruption - Checksum Mismatch caught and corrupted record safely skipped");
+        System.out.println("✅ Passed Scenario: Data Corruption - Checksum Mismatch stops replay at the damaged record");
     }
 
     /** Two segments in one millisecond used to share a file, so flushing one deleted the other. */

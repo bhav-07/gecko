@@ -1,6 +1,9 @@
 package com.bhav.gecko.store.diskstore;
 
 import com.bhav.gecko.exception.KeyNotFoundException;
+import com.bhav.gecko.store.memtable.MemTableRecord;
+import com.bhav.gecko.store.wal.Operation;
+import com.bhav.gecko.store.wal.WriteAheadLog;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
@@ -191,5 +194,43 @@ class DiskStoreServiceImplTest {
         RuntimeException e = assertThrows(RuntimeException.class, () -> newStore(4096, 4));
         assertTrue(e.getCause().getMessage().contains("sst_99"), e.getCause().getMessage());
         assertFalse(Files.exists(sstDir.resolve("sst_99.data")), "startup must not create an empty table");
+    }
+
+    private static WriteAheadLog activeWal(DiskStoreServiceImpl store) {
+        return (WriteAheadLog) ReflectionTestUtils.getField(store, "activeWal");
+    }
+
+    private Path writeSegment(long number, String... keyValues) throws Exception {
+        Path file = tempDir.resolve("wal").resolve("wal_" + number + ".log");
+        WriteAheadLog wal = new WriteAheadLog(file.toString());
+        for (int i = 0; i < keyValues.length; i += 2) {
+            wal.appendWALOperation(Operation.PUT, new MemTableRecord(keyValues[i], keyValues[i + 1]));
+        }
+        wal.close();
+        return file;
+    }
+
+    /**
+     * Recovery deletes the segments it replayed. If one held records it could not read,
+     * that file is the only copy of them, so it must be kept.
+     */
+    @Test
+    void damagedSegmentIsKeptAndLaterSegmentsStillReplay() throws Exception {
+        Path damaged = writeSegment(1, "a", "old", "b", "1", "c", "1");
+        byte[] bytes = Files.readAllBytes(damaged);
+        bytes[bytes.length / 2] ^= (byte) 0xFF;      // inside the second of three records
+        Files.write(damaged, bytes);
+        writeSegment(2, "a", "new", "d", "1");
+
+        DiskStoreServiceImpl store = newStore(4096, 1_000_000);
+        assertEquals("new", store.get("a").getValue());
+        assertEquals("1", store.get("d").getValue());
+        assertThrows(KeyNotFoundException.class, () -> store.get("b"));
+        assertThrows(KeyNotFoundException.class, () -> store.get("c"));
+        assertFalse(Files.exists(damaged), "a damaged segment must not be replayed again");
+        assertArrayEquals(bytes, Files.readAllBytes(tempDir.resolve("wal").resolve("wal_1.log.corrupt")));
+        // wal_2 was replayed and deleted, and the kept file's number must not be used again.
+        assertTrue(activeWal(store).getFilePath().endsWith("wal_2.log"), activeWal(store).getFilePath());
+        shutdownAndWait(store);
     }
 }

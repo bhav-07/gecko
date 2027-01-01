@@ -438,13 +438,19 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         List<Path> segments = WriteAheadLog.listSegments(WAL_DIR);
         if (segments.isEmpty())
             return;
+        Set<Path> damaged = new HashSet<>();
         for (Path segment : segments) {
             WriteAheadLog wal = new WriteAheadLog(segment.toString());
-            List<WALEntry> entries = wal.readAllEntries();
-            for (WALEntry entry : entries) {
+            WriteAheadLog.Replay replay = wal.replay();
+            wal.close();
+            for (WALEntry entry : replay.entries()) {
                 applyWALEntry(entry);
             }
-            wal.close();
+            // Later segments are still replayed. They only hold newer writes, so applying
+            // them can't bring back an older value.
+            if (replay.damage() != null) {
+                damaged.add(segment);
+            }
         }
 
         // 1. If we recovered any data, flush it immediately to an SSTable
@@ -459,8 +465,14 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             this.memtable = new Memtable();
         }
 
-        // 2. Now that data is safely on disk (or memtable was empty), delete all old WAL segments
+        // 2. Now that data is safely on disk (or memtable was empty), remove the old segments.
+        // A damaged one is kept, since it may hold the only copy of what couldn't be read.
         for (Path segment : segments) {
+            if (damaged.contains(segment)) {
+                logger.error("Kept a damaged WAL segment for inspection: "
+                        + WriteAheadLog.keepDamagedSegment(segment));
+                continue;
+            }
             try {
                 Files.delete(segment);
             } catch (IOException e) {

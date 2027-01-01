@@ -4,12 +4,16 @@ import com.bhav.gecko.store.FileSync;
 import com.bhav.gecko.store.memtable.Header;
 import com.bhav.gecko.store.memtable.MemTableRecord;
 
+import org.apache.commons.logging.Log;
+import org.apache.commons.logging.LogFactory;
+
 import java.io.File;
 import java.io.FileOutputStream;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardCopyOption;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.Comparator;
@@ -19,7 +23,10 @@ import java.util.regex.Pattern;
 
 public class WriteAheadLog {
 
+    private static final Log logger = LogFactory.getLog(WriteAheadLog.class);
+    private static final String CORRUPT_SUFFIX = ".corrupt";
     private static final Pattern SEGMENT = Pattern.compile("wal_(\\d+)\\.log");
+    private static final Pattern SEGMENT_OR_CORRUPT = Pattern.compile("wal_(\\d+)\\.log(\\.corrupt)?");
 
     private final String filePath;
     private FileOutputStream fileStream;
@@ -47,7 +54,8 @@ public class WriteAheadLog {
 
         long next = 1;
         for (String name : fileNames(directory)) {
-            Matcher m = SEGMENT.matcher(name);
+            // Kept damaged segments count too, so their names are never reused.
+            Matcher m = SEGMENT_OR_CORRUPT.matcher(name);
             if (m.matches()) {
                 next = Math.max(next, Long.parseLong(m.group(1)) + 1);
             }
@@ -132,54 +140,72 @@ public class WriteAheadLog {
         }
     }
 
-    public List<WALEntry> readAllEntries() throws Exception {
-        List<WALEntry> entries = new ArrayList<>();
+    /** What replay found. damage is null if every byte was read, otherwise why it stopped. */
+    public record Replay(List<WALEntry> entries, String damage) {
+    }
 
-        if (!Files.exists(Paths.get(filePath))) {
-            return entries;
+    public List<WALEntry> readAllEntries() throws IOException {
+        return replay().entries();
+    }
+
+    /**
+     * Reads records until the end of the segment or the first bad one. It never continues
+     * past a bad record: the length used to find the next one may be what got damaged.
+     */
+    public Replay replay() throws IOException {
+        List<WALEntry> entries = new ArrayList<>();
+        Path path = Paths.get(filePath);
+        if (!Files.exists(path)) {
+            return new Replay(entries, null);
         }
 
-        byte[] walData = Files.readAllBytes(Paths.get(filePath));
+        byte[] walData = Files.readAllBytes(path);
         int offset = 0;
-
         while (offset < walData.length) {
             try {
-                if (offset >= walData.length)
-                    break;
                 Operation operation = Operation.fromByte(walData[offset]);
-                offset++;
-
-                if (offset + Header.HEADER_SIZE > walData.length) {
-                    throw new Exception("Incomplete WAL entry - header truncated");
+                int recordStart = offset + 1;
+                if (recordStart + Header.HEADER_SIZE > walData.length) {
+                    throw new IOException("the file ends inside a record header");
                 }
 
-                Header header = Header.fromBytes(Arrays.copyOfRange(walData, offset, offset + Header.HEADER_SIZE));
-
-                int totalRecordSize = Header.HEADER_SIZE + header.getKeySize() + header.getValueSize();
-
-                if (offset + totalRecordSize > walData.length) {
-                    throw new Exception("Incomplete WAL entry - record truncated");
+                Header header = Header.fromBytes(
+                        Arrays.copyOfRange(walData, recordStart, recordStart + Header.HEADER_SIZE));
+                if (header.getKeySize() < 0 || header.getValueSize() < 0) {
+                    throw new IOException("negative record length");
+                }
+                long recordEnd = (long) recordStart + Header.HEADER_SIZE
+                        + header.getKeySize() + header.getValueSize();
+                if (recordEnd > walData.length) {
+                    throw new IOException("the file ends inside a record");
                 }
 
                 MemTableRecord record = MemTableRecord
-                        .decodeKV(Arrays.copyOfRange(walData, offset, offset + totalRecordSize));
-
+                        .decodeKV(Arrays.copyOfRange(walData, recordStart, (int) recordEnd));
                 if (!record.verifyChecksum()) {
-                    System.err.println("Checksum mismatch for record: " + record.getKey() + " - skipping");
-                    offset += totalRecordSize;
-                    continue;
+                    throw new IOException("checksum mismatch");
                 }
 
                 entries.add(new WALEntry(operation, record));
-                offset += totalRecordSize;
-
+                offset = (int) recordEnd;
             } catch (Exception e) {
-                System.err.println("Error reading WAL entry at offset " + offset + ": " + e.getMessage());
-                break;
+                String damage = e.getMessage() + " at byte " + offset + " of " + walData.length;
+                logger.error("Stopped replaying WAL segment " + filePath + ": " + damage + ". Recovered "
+                        + entries.size() + " records before it.");
+                return new Replay(entries, damage);
             }
         }
+        return new Replay(entries, null);
+    }
 
-        return entries;
+    /**
+     * Sets a segment that replay could not fully read aside, next to the live segments but
+     * under a name that recovery ignores. It may hold the only copy of some writes.
+     */
+    public static Path keepDamagedSegment(Path segment) throws IOException {
+        Path kept = segment.resolveSibling(segment.getFileName() + CORRUPT_SUFFIX);
+        Files.move(segment, kept, StandardCopyOption.ATOMIC_MOVE);
+        return kept;
     }
 
     public void deleteSegment() throws IOException {

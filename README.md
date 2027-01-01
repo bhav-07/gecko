@@ -45,6 +45,7 @@ Gecko is not a transactional (ACID) database. Every operation touches a single k
 | Flush and compaction are crash-consistent. SSTable files and their directory are fsynced before the fsynced manifest commits them, and only then are the WAL segment or the old SSTables deleted. | ✅ |
 | The engine refuses to start if an SSTable listed in the manifest is missing or empty, or if the manifest itself is damaged, instead of silently serving older data. An unfinished last line left by a crash is removed. | ✅ |
 | Acknowledged writes survive a power loss. | ⚠️ Up to `wal.sync.interval.ms` (200ms by default) of acknowledged writes can be lost, as with Redis's `appendfsync everysec`. With `wal.sync.interval.ms=0` every write is fsynced before it is acknowledged. |
+| WAL replay never reads past a damaged record. | ✅ Replay of that segment stops there and the file is kept as `wal_<n>.log.corrupt`. Later segments still replay. |
 | Multi-key writes are all-or-nothing. | ❌ There are no transactions. `/bulk` writes keys one at a time and reports any keys that failed. |
 
 Known issues still open:
