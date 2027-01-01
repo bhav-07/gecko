@@ -1,7 +1,8 @@
 package com.bhav.gecko.store.diskstore;
 
-import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
@@ -414,17 +415,11 @@ public class DiskStoreServiceImpl implements DiskStoreService {
     }
 
     public void recoverFromWAL() throws Exception {
-        File walDir = new File(WAL_DIR);
-        if (!walDir.exists())
+        List<Path> segments = WriteAheadLog.listSegments(WAL_DIR);
+        if (segments.isEmpty())
             return;
-        File[] segments = walDir.listFiles((d, name) -> name.startsWith("wal_") && name.endsWith(".log"));
-        if (segments == null || segments.length == 0)
-            return;
-        // Sort by timestamp embedded in filename
-        Arrays.sort(segments,
-                Comparator.comparingLong(f -> Long.parseLong(f.getName().replace("wal_", "").replace(".log", ""))));
-        for (File segment : segments) {
-            WriteAheadLog wal = new WriteAheadLog(segment.getAbsolutePath());
+        for (Path segment : segments) {
+            WriteAheadLog wal = new WriteAheadLog(segment.toString());
             List<WALEntry> entries = wal.readAllEntries();
             for (WALEntry entry : entries) {
                 applyWALEntry(entry);
@@ -445,12 +440,14 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         }
 
         // 2. Now that data is safely on disk (or memtable was empty), delete all old WAL segments
-        for (File segment : segments) {
-            if (!segment.delete()) {
-                logger.warn("Failed to delete recovered WAL segment: " + segment.getName());
+        for (Path segment : segments) {
+            try {
+                Files.delete(segment);
+            } catch (IOException e) {
+                logger.warn("Failed to delete recovered WAL segment: " + segment, e);
             }
         }
-        logger.info("WAL recovery complete. Cleaned up " + segments.length + " segments.");
+        logger.info("WAL recovery complete. Replayed " + segments.size() + " segments.");
     }
 
     private void applyWALEntry(WALEntry entry) throws Exception {

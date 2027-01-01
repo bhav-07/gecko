@@ -5,11 +5,12 @@ import com.bhav.gecko.store.memtable.MemTableRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 
-import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -207,5 +208,30 @@ public class WriteAheadLogTest {
         assertEquals("key3", entries.get(1).getRecord().getKey());
         
         System.out.println("✅ Passed Scenario: Data Corruption - Checksum Mismatch caught and corrupted record safely skipped");
+    }
+
+    /** Two segments in one millisecond used to share a file, so flushing one deleted the other. */
+    @Test
+    void segmentsNeverShareAFile() throws Exception {
+        Set<String> paths = new HashSet<>();
+        for (int i = 0; i < 200; i++) {
+            WriteAheadLog wal = WriteAheadLog.createSegment(tempDir.toString());
+            wal.close();
+            assertTrue(paths.add(wal.getFilePath()), "segment reused " + wal.getFilePath());
+        }
+    }
+
+    /** Replay order is the number in the filename, so it must not depend on the clock. */
+    @Test
+    void newSegmentSortsAfterExistingOnesEvenIfTheClockWentBackwards() throws Exception {
+        long fromTheFuture = System.currentTimeMillis() + 3_600_000;
+        Files.createFile(tempDir.resolve("wal_" + fromTheFuture + ".log"));
+
+        WriteAheadLog wal = WriteAheadLog.createSegment(tempDir.toString());
+        wal.close();
+
+        String name = Path.of(wal.getFilePath()).getFileName().toString();
+        long number = Long.parseLong(name.replace("wal_", "").replace(".log", ""));
+        assertTrue(number > fromTheFuture, name + " would be replayed before older data");
     }
 }
