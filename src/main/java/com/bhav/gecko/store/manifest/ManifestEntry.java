@@ -22,6 +22,9 @@ public class ManifestEntry {
             throw new IllegalArgumentException("Malformed manifest line: " + line);
         }
         String action = parts[0];
+        if (!action.equals("ADD") && !action.equals("REMOVE")) {
+            throw new IllegalArgumentException("Unknown manifest action: " + action);
+        }
         int sstId = Integer.parseInt(parts[1]);
         long timestamp = Long.parseLong(parts[2]);
         return new ManifestEntry(action, sstId, timestamp);

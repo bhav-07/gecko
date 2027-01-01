@@ -5,10 +5,13 @@ import org.apache.commons.logging.Log;
 import org.apache.commons.logging.LogFactory;
 
 import java.io.*;
+import java.nio.ByteBuffer;
+import java.nio.channels.FileChannel;
 import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.Paths;
+import java.nio.file.StandardOpenOption;
 import java.util.ArrayList;
 import java.util.List;
 
@@ -37,6 +40,11 @@ public class Manifest {
     private final String manifestPath;
     private final List<ManifestEntry> entries = new ArrayList<>();
 
+    // Set when a failed append could not be rolled back: the file may end in half a line,
+    // and everything after goodLength has to go before the next append.
+    private boolean brokenTail;
+    private long goodLength;
+
     public Manifest(String sstDirectory) {
         this.manifestPath = sstDirectory + File.separator + MANIFEST_FILENAME;
     }
@@ -44,7 +52,14 @@ public class Manifest {
     /**
      * Reads the manifest file from disk and populates the in-memory entries list.
      * If the file doesn't exist, this is treated as a fresh database with no SSTables.
-     * Malformed lines are logged and skipped rather than crashing the server.
+     *
+     * A last line with no newline is an append that a crash cut short. It is removed from
+     * the file, because the next append would otherwise continue that line and both would
+     * be lost. Dropping it is safe: its fsync never returned, so the caller had not yet
+     * deleted the WAL segment or the SSTables that hold the same data.
+     *
+     * A malformed line that does end in a newline is damage, not a crash. Skipping it could
+     * silently lose an SSTable, so this throws and leaves the file as it is.
      */
     public synchronized void load() throws IOException {
         Path path = Paths.get(manifestPath);
@@ -53,15 +68,29 @@ public class Manifest {
             return;
         }
 
-        List<String> lines = Files.readAllLines(path, StandardCharsets.UTF_8);
-        for (String line : lines) {
-            if (line.isBlank()) continue;
+        byte[] bytes = Files.readAllBytes(path);
+        int committed = bytes.length;
+        while (committed > 0 && bytes[committed - 1] != '\n') {
+            committed--;
+        }
+
+        String[] lines = new String(bytes, 0, committed, StandardCharsets.UTF_8).split("\n");
+        for (int i = 0; i < lines.length; i++) {
+            if (lines[i].isBlank()) continue;
             try {
-                ManifestEntry entry = ManifestEntry.fromLine(line);
-                entries.add(entry);
-            } catch (Exception e) {
-                // A malformed line could be from a crash mid-write. Log and skip it.
-                logger.warn("Skipping malformed manifest line: '" + line + "' — " + e.getMessage());
+                entries.add(ManifestEntry.fromLine(lines[i]));
+            } catch (IllegalArgumentException e) {
+                throw new IOException("Manifest " + manifestPath + " is damaged at line " + (i + 1)
+                        + ": '" + lines[i].trim() + "'. Refusing to start, because skipping it could"
+                        + " lose an SSTable. Compare it with the sst_* files and repair it by hand.", e);
+            }
+        }
+
+        if (committed < bytes.length) {
+            logger.warn("Removing an unfinished last line from the manifest: '"
+                    + new String(bytes, committed, bytes.length - committed, StandardCharsets.UTF_8) + "'");
+            try (FileChannel channel = FileChannel.open(path, StandardOpenOption.WRITE)) {
+                truncate(channel, committed);
             }
         }
 
@@ -83,7 +112,6 @@ public class Manifest {
 
     /**
      * Appends a REMOVE entry for an SSTable that has been merged away during compaction.
-     * Reserved for future use — not called yet.
      */
     public synchronized void removeEntry(int sstCounter) throws IOException {
         ManifestEntry entry = new ManifestEntry(ACTION_REMOVE, sstCounter, System.currentTimeMillis());
@@ -132,6 +160,8 @@ public class Manifest {
     /**
      * Appends a single entry line to the manifest file and fsyncs it to disk.
      * This guarantees the entry survives a power failure immediately after the write.
+     * If the append fails, whatever part of the line was written is removed again, so the
+     * next append starts on a line of its own.
      */
     private void appendToDisk(ManifestEntry entry) throws IOException {
         Path path = Paths.get(manifestPath);
@@ -142,17 +172,50 @@ public class Manifest {
         byte[] bytes = line.getBytes(StandardCharsets.UTF_8);
 
         boolean isNewFile = !Files.exists(path);
-        try (FileOutputStream fos = new FileOutputStream(manifestPath, /* append= */ true)) {
-            fos.write(bytes);
-            fos.flush();
-            // Critical: force the OS page cache to flush to physical disk before we
-            // return to the caller, who will then delete the WAL segment.
-            fos.getFD().sync();
+        try (FileChannel channel = FileChannel.open(path,
+                StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+            long end = channel.size();
+            if (brokenTail) {
+                // An earlier rollback failed. Retry it before adding anything.
+                truncate(channel, goodLength);
+                end = goodLength;
+                brokenTail = false;
+            }
+            try {
+                channel.position(end);
+                // Critical: forces the OS page cache to physical disk before we return
+                // to the caller, who will then delete the WAL segment.
+                writeAndSync(channel, bytes);
+            } catch (IOException e) {
+                goodLength = end;
+                brokenTail = true;
+                try {
+                    truncate(channel, end);
+                    brokenTail = false;
+                } catch (IOException rollback) {
+                    e.addSuppressed(rollback);
+                }
+                throw e;
+            }
         }
         if (isNewFile) {
             // The first write creates the manifest file; persist its directory entry too.
             FileSync.syncDirectory(path.getParent());
         }
+    }
+
+    /** Separate from appendToDisk so a test can make it fail halfway. */
+    void writeAndSync(FileChannel channel, byte[] bytes) throws IOException {
+        ByteBuffer buffer = ByteBuffer.wrap(bytes);
+        while (buffer.hasRemaining()) {
+            channel.write(buffer);
+        }
+        channel.force(true);
+    }
+
+    private static void truncate(FileChannel channel, long length) throws IOException {
+        channel.truncate(length);
+        channel.force(true);
     }
 
     public String getManifestPath() {
