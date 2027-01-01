@@ -96,7 +96,7 @@ All knobs are managed in `src/main/resources/application.properties`:
 | -------------------------- | --------------------------------------------------------------- | ----------------- |
 | `wal.directory`            | Directory for WAL segments                                      | `./wal_data`      |
 | `sst.directory`            | Directory for SSTables and Manifest                             | `./sst`           |
-| `memtable.flsuh.threshold` | Memtable size in bytes before a flush is triggered              | `10485760` (10MB) |
+| `memtable.flush.threshold` | Memtable size in bytes before a flush is triggered. The old misspelling `memtable.flsuh.threshold` still works and wins if both are set. | `10485760` (10MB) |
 | `wal.sync.interval.ms`     | How often the background thread fsyncs the WAL to physical disk (`0` = fsync every write) | `200`             |
 | `read.cache.enabled`       | Enable or disable the LRU read cache                            | `true`            |
 | `read.cache.capacity`      | Maximum number of entries the LRU cache holds                   | `1000`            |

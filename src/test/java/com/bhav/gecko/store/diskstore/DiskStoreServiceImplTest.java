@@ -8,6 +8,8 @@ import com.bhav.gecko.store.wal.WriteAheadLog;
 import io.micrometer.core.instrument.simple.SimpleMeterRegistry;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.beans.factory.annotation.Value;
+import org.springframework.mock.env.MockEnvironment;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.FileOutputStream;
@@ -375,5 +377,18 @@ class DiskStoreServiceImplTest {
         // wal_2 was replayed and deleted, and the kept file's number must not be used again.
         assertTrue(activeWal(store).getFilePath().endsWith("wal_2.log"), activeWal(store).getFilePath());
         shutdownAndWait(store);
+    }
+
+    /** The property used to be misspelled. Setups that still pass the old name must keep working. */
+    @Test
+    void flushThresholdAcceptsTheOldMisspelledProperty() throws Exception {
+        String expression = DiskStoreServiceImpl.class.getDeclaredField("MEMTABLE_FLUSH_THRESHOLD")
+                .getAnnotation(Value.class).value();
+
+        MockEnvironment shipped = new MockEnvironment().withProperty("memtable.flush.threshold", "10");
+        assertEquals("10", shipped.resolveRequiredPlaceholders(expression));
+
+        shipped.setProperty("memtable.flsuh.threshold", "20");
+        assertEquals("20", shipped.resolveRequiredPlaceholders(expression));
     }
 }

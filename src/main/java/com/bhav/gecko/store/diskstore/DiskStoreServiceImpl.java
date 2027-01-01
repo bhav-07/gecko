@@ -81,7 +81,9 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
     private ScheduledExecutorService walSyncExecutor;
 
-    @Value("${memtable.flsuh.threshold}")
+    // The misspelled name came first and may still be passed in from outside, so it wins
+    // if it is set. Only the correct name is in application.properties.
+    @Value("${memtable.flsuh.threshold:${memtable.flush.threshold}}")
     private int MEMTABLE_FLUSH_THRESHOLD;
 
     @Value("${read.cache.enabled:true}")
