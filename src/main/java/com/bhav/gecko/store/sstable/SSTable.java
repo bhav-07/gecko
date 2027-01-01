@@ -254,7 +254,7 @@ public class SSTable {
         table.minKey = sortedEntries.getFirst().getKey();
         table.maxKey = sortedEntries.getLast().getKey();
 
-        // Every 1000th key will be put into the sparse index
+        // Every SPARSE_INDEX_SAMPLE_SIZE-th key goes into the sparse index
         for (int i = 0; i < sortedEntries.size(); i++) {
             MemTableRecord record = sortedEntries.get(i);
             table.sizeInBytes += record.getRecordSize();

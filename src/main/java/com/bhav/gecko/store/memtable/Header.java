@@ -9,7 +9,7 @@ import java.nio.ByteOrder;
  *
  * <p>Every record written to the WAL, SSTable, or disk store follows this layout:
  * <pre>
- *   [ Header (17 bytes) ][ Key (keySize bytes) ][ Value (valueSize bytes) ]
+ *   [ Header (21 bytes) ][ Key (keySize bytes) ][ Value (valueSize bytes) ]
  * </pre>
  *
  * <p>Reading the header first tells you exactly how many bytes to read next for
@@ -54,7 +54,7 @@ public class Header {
      *
      * @param checkSum  the checksum of the record for integrity verification
      * @param tombstone {@code 1} if this record is deleted, {@code 0} otherwise
-     * @param timeStamp the time the record was written, as a Unix timestamp in seconds
+     * @param timeStamp the time the record was written, as a Unix timestamp in milliseconds
      * @param keySize   the length of the key in bytes
      * @param valueSize the length of the value in bytes
      */
