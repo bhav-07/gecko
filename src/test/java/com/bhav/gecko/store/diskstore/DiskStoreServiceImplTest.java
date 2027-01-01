@@ -1,6 +1,7 @@
 package com.bhav.gecko.store.diskstore;
 
 import com.bhav.gecko.exception.KeyNotFoundException;
+import com.bhav.gecko.exception.StorageException;
 import com.bhav.gecko.store.memtable.MemTableRecord;
 import com.bhav.gecko.store.wal.Operation;
 import com.bhav.gecko.store.wal.WriteAheadLog;
@@ -9,6 +10,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.FileOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
@@ -198,6 +200,51 @@ class DiskStoreServiceImplTest {
 
     private static WriteAheadLog activeWal(DiskStoreServiceImpl store) {
         return (WriteAheadLog) ReflectionTestUtils.getField(store, "activeWal");
+    }
+
+    /** After a failed fsync the kernel may have dropped the data, so no later write can be trusted. */
+    @Test
+    void writesAreRejectedAfterABackgroundFsyncFailsAndReadsStillWork() throws Exception {
+        DiskStoreServiceImpl store = newStore(1 << 20, 1_000_000);
+        store.put("before", "1");
+
+        // Closing the stream underneath the WAL makes its next fsync fail, as a dead disk would.
+        WriteAheadLog wal = activeWal(store);
+        FileOutputStream real = (FileOutputStream) ReflectionTestUtils.getField(wal, "fileStream");
+        real.close();
+        Thread.sleep(300);   // several 50 ms sync intervals
+
+        // Give the WAL a working stream again: the failure must be remembered, not retried.
+        FileOutputStream working = new FileOutputStream(wal.getFilePath(), true);
+        ReflectionTestUtils.setField(wal, "fileStream", working);
+
+        assertThrows(StorageException.class, () -> store.put("after", "2"));
+        assertThrows(StorageException.class, () -> store.delete("before"));
+        assertEquals("1", store.get("before").getValue());
+        assertThrows(KeyNotFoundException.class, () -> store.get("after"));
+        shutdownAndWait(store);
+
+        DiskStoreServiceImpl restarted = newStore(1 << 20, 1_000_000);
+        assertEquals("1", restarted.get("before").getValue());
+        restarted.put("after", "2");
+        assertEquals("2", restarted.get("after").getValue());
+        shutdownAndWait(restarted);
+    }
+
+    /** A flush deletes segments while the sync thread may still hold them. That is not a disk failure. */
+    @Test
+    void syncingASegmentThatAFlushAlreadyDeletedIsNotAFailure() throws Exception {
+        DiskStoreServiceImpl store = newStore(512, 1_000_000);
+        ReflectionTestUtils.invokeMethod(store, "syncWal");
+        WriteAheadLog first = activeWal(store);
+        store.put("big", "x".repeat(600));
+        quiesce(store);
+        first.sync();
+        for (int i = 0; i < 300; i++) {
+            store.put("k" + i, "v".repeat(100));
+            if (i % 10 == 0) Thread.sleep(5);
+        }
+        shutdownAndWait(store);
     }
 
     private Path writeSegment(long number, String... keyValues) throws Exception {

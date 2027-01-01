@@ -30,6 +30,9 @@ public class WriteAheadLog {
 
     private final String filePath;
     private FileOutputStream fileStream;
+    private boolean closed;
+    // The first append or fsync error. Once set, this segment never accepts a write again.
+    private IOException failure;
 
     public WriteAheadLog(String filePath) throws IOException {
         this.filePath = filePath;
@@ -109,34 +112,58 @@ public class WriteAheadLog {
     /**
      * Appends one operation. With syncNow, the record is also fsynced before this
      * returns, inside the same lock, so the caller acknowledges the write only once it
-     * is on disk. A failed fsync throws: after a failed fsync the kernel may already
-     * have dropped the dirty pages, so the write must be reported as failed, not retried.
+     * is on disk.
+     *
+     * Any write or fsync error is permanent for this segment. A failed write can leave
+     * half a record behind, which makes everything after it unreadable on replay. After a
+     * failed fsync the kernel may already have dropped the dirty pages, so a retry can
+     * report success for data that is gone.
      */
     public synchronized void appendWALOperation(Operation op, MemTableRecord record, boolean syncNow)
             throws Exception {
+        throwIfFailed();
+        if (closed) {
+            throw new IOException("WAL segment is closed: " + filePath);
+        }
         byte[] encodedRecord = record.encodeKV();
         byte[] entry = new byte[1 + encodedRecord.length];
         entry[0] = op.getValue();
         System.arraycopy(encodedRecord, 0, entry, 1, encodedRecord.length);
-        fileStream.write(entry);
-        
-        // Push the bytes to the Operating System's page cache.
-        // We have deliberately removed fileStream.getFD().sync() here to achieve 
-        // maximum benchmark throughput. The OS will flush to physical disk on its own schedule.
-        fileStream.flush(); 
 
-        if (syncNow) {
-            fileStream.getFD().sync();
+        try {
+            // This only reaches the operating system's page cache. Unless syncNow is set,
+            // the background sync is what puts it on disk.
+            fileStream.write(entry);
+            if (syncNow) {
+                fileStream.getFD().sync();
+            }
+        } catch (IOException e) {
+            failure = e;
+            throw e;
         }
     }
 
-    public synchronized void sync() {
-        if (fileStream != null) {
-            try {
-                fileStream.getFD().sync();
-            } catch (IOException e) {
-                System.err.println("Warning: Background WAL sync failed: " + e.getMessage());
-            }
+    /**
+     * Forces everything appended so far to disk. Does nothing on a closed segment: a flush
+     * closes and deletes a segment once its data is safe in an SSTable, and the sync thread
+     * may still be holding it at that moment.
+     */
+    public synchronized void sync() throws IOException {
+        if (closed) {
+            return;
+        }
+        throwIfFailed();
+        try {
+            fileStream.getFD().sync();
+        } catch (IOException e) {
+            failure = e;
+            throw e;
+        }
+    }
+
+    private void throwIfFailed() throws IOException {
+        if (failure != null) {
+            throw new IOException("WAL segment " + filePath + " failed earlier: " + failure.getMessage(), failure);
         }
     }
 
@@ -213,10 +240,9 @@ public class WriteAheadLog {
         Files.deleteIfExists(Paths.get(filePath));
     }
 
-    public void close() throws IOException {
-        if (fileStream != null) {
-            fileStream.close();
-        }
+    public synchronized void close() throws IOException {
+        closed = true;
+        fileStream.close();
     }
 
     public String getFilePath() {

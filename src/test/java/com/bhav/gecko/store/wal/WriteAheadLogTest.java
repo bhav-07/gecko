@@ -4,7 +4,9 @@ import com.bhav.gecko.store.memtable.Header;
 import com.bhav.gecko.store.memtable.MemTableRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 
+import java.io.FileOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
@@ -232,5 +234,25 @@ public class WriteAheadLogTest {
         String name = Path.of(wal.getFilePath()).getFileName().toString();
         long number = Long.parseLong(name.replace("wal_", "").replace(".log", ""));
         assertTrue(number > fromTheFuture, name + " would be replayed before older data");
+    }
+
+    /**
+     * A failed append can leave part of a record behind. Anything written after it is
+     * unreadable on replay, so the segment must refuse further writes.
+     */
+    @Test
+    void segmentRejectsWritesAfterAFailedAppend() throws Exception {
+        WriteAheadLog wal = new WriteAheadLog(tempDir.resolve("wal_1.log").toString());
+        FileOutputStream healthy = (FileOutputStream) ReflectionTestUtils.getField(wal, "fileStream");
+
+        FileOutputStream broken = new FileOutputStream(tempDir.resolve("broken").toFile());
+        broken.close();
+        ReflectionTestUtils.setField(wal, "fileStream", broken);
+        assertThrows(Exception.class, () -> wal.appendWALOperation(Operation.PUT, new MemTableRecord("a", "1")));
+
+        // The disk "recovers", but the segment must stay failed.
+        ReflectionTestUtils.setField(wal, "fileStream", healthy);
+        assertThrows(Exception.class, () -> wal.appendWALOperation(Operation.PUT, new MemTableRecord("b", "2")));
+        wal.close();
     }
 }

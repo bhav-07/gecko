@@ -10,7 +10,7 @@ import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -48,6 +48,9 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
     private volatile Memtable memtable = new Memtable();
     private WriteAheadLog activeWal;
+    // The first WAL append or fsync error. Once set, every write is rejected until a
+    // restart. Reads are not affected.
+    private final AtomicReference<Exception> walFailure = new AtomicReference<>();
     private Manifest manifest;
     private static final Log logger = LogFactory.getLog(DiskStoreServiceImpl.class);
     private final List<Memtable> immutableMemtables = new CopyOnWriteArrayList<>();
@@ -123,22 +126,8 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             // is fsynced before it is acknowledged, so no background sync is needed.
             if (walSyncIntervalMs > 0) {
                 this.walSyncExecutor = Executors.newSingleThreadScheduledExecutor();
-                this.walSyncExecutor.scheduleAtFixedRate(() -> {
-                    try {
-                        WriteAheadLog currentWal;
-                        rwLock.readLock().lock();
-                        try {
-                            currentWal = this.activeWal;
-                        } finally {
-                            rwLock.readLock().unlock();
-                        }
-                        if (currentWal != null) {
-                            currentWal.sync();
-                        }
-                    } catch (Exception e) {
-                        logger.error("Error during background WAL sync", e);
-                    }
-                }, walSyncIntervalMs, walSyncIntervalMs, TimeUnit.MILLISECONDS);
+                this.walSyncExecutor.scheduleAtFixedRate(
+                        this::syncWal, walSyncIntervalMs, walSyncIntervalMs, TimeUnit.MILLISECONDS);
             }
 
             logger.info("Initialized: " + sstables.size() + " SSTables loaded");
@@ -195,18 +184,58 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         return walSyncIntervalMs == 0;
     }
 
+    /** Fsyncs the active segment. */
+    private void syncWal() {
+        if (walFailure.get() != null) {
+            return;
+        }
+        try {
+            WriteAheadLog currentWal;
+            rwLock.readLock().lock();
+            try {
+                currentWal = this.activeWal;
+            } finally {
+                rwLock.readLock().unlock();
+            }
+            currentWal.sync();
+        } catch (Exception e) {
+            failWrites(e);
+        }
+    }
+
+    private void failWrites(Exception cause) {
+        // No lock here: a writer calls this holding the read lock, and a rotation holds
+        // flushLock while it waits for the write lock, so taking flushLock could deadlock.
+        if (walFailure.compareAndSet(null, cause)) {
+            logger.error("WAL write or fsync failed. Rejecting all writes until a restart; reads still work.", cause);
+        }
+    }
+
+    /** Appends to the active segment. Callers must hold the read lock. */
+    private void appendToWal(Operation op, MemTableRecord record) {
+        Exception earlier = walFailure.get();
+        if (earlier != null) {
+            throw new StorageException("Writes are disabled until a restart because the WAL failed: "
+                    + earlier.getMessage(), earlier);
+        }
+        Timer.Sample sample = Timer.start(meterRegistry);
+        try {
+            activeWal.appendWALOperation(op, record, syncEveryWrite());
+        } catch (Exception e) {
+            failWrites(e);
+            throw new StorageException("Failed to write to the WAL: " + e.getMessage(), e);
+        } finally {
+            sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
+        }
+    }
+
     public void put(String key, String value) throws Exception {
 
         MemTableRecord record = new MemTableRecord(key, value);
 
         rwLock.readLock().lock();
         try {
-            Timer.Sample sample = Timer.start(meterRegistry);
-            try {
-                activeWal.appendWALOperation(Operation.PUT, record, syncEveryWrite());
-            } finally {
-                sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
-            }
+            appendToWal(Operation.PUT, record);
             memtable.put(key, record);
             readCache.invalidate(key);
         } finally {
@@ -419,12 +448,7 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
         rwLock.readLock().lock();
         try {
-            Timer.Sample sample = Timer.start(meterRegistry);
-            try {
-                activeWal.appendWALOperation(Operation.DELETE, tombstoneRecord, syncEveryWrite());
-            } finally {
-                sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
-            }
+            appendToWal(Operation.DELETE, tombstoneRecord);
             memtable.delete(key, tombstoneRecord);
             readCache.invalidate(key);
         } finally {
@@ -508,7 +532,7 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         flushExecutor.shutdown();
         try {
             if (activeWal != null) {
-                activeWal.sync();
+                syncWal();
                 activeWal.close();
             }
         } catch (Exception e) {
