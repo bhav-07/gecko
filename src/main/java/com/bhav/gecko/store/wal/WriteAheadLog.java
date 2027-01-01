@@ -94,7 +94,18 @@ public class WriteAheadLog {
         return Arrays.asList(names);
     }
 
-    public synchronized void appendWALOperation(Operation op, MemTableRecord record) throws Exception {
+    public void appendWALOperation(Operation op, MemTableRecord record) throws Exception {
+        appendWALOperation(op, record, false);
+    }
+
+    /**
+     * Appends one operation. With syncNow, the record is also fsynced before this
+     * returns, inside the same lock, so the caller acknowledges the write only once it
+     * is on disk. A failed fsync throws: after a failed fsync the kernel may already
+     * have dropped the dirty pages, so the write must be reported as failed, not retried.
+     */
+    public synchronized void appendWALOperation(Operation op, MemTableRecord record, boolean syncNow)
+            throws Exception {
         byte[] encodedRecord = record.encodeKV();
         byte[] entry = new byte[1 + encodedRecord.length];
         entry[0] = op.getValue();
@@ -105,6 +116,10 @@ public class WriteAheadLog {
         // We have deliberately removed fileStream.getFD().sync() here to achieve 
         // maximum benchmark throughput. The OS will flush to physical disk on its own schedule.
         fileStream.flush(); 
+
+        if (syncNow) {
+            fileStream.getFD().sync();
+        }
     }
 
     public synchronized void sync() {

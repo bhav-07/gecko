@@ -29,7 +29,7 @@ Benchmarked at **80,000+ writes/second** on consumer hardware under concurrent l
 
 ### Durability & Performance
 
-- **Asynchronous WAL Sync**: Rather than forcing a physical disk flush (`fsync`) on every single write, a background scheduled thread syncs the WAL to disk every `wal.sync.interval.ms` milliseconds (200ms in the shipped config). This is the same strategy as Redis's `appendfsync everysec`. In the event of a complete power failure, writes acknowledged within the last sync interval are at risk.
+- **Asynchronous WAL Sync**: Rather than forcing a physical disk flush (`fsync`) on every single write, a background scheduled thread syncs the WAL to disk every `wal.sync.interval.ms` milliseconds (200ms in the shipped config). This is the same strategy as Redis's `appendfsync everysec`. In the event of a complete power failure, writes acknowledged within the last sync interval are at risk. Setting `wal.sync.interval.ms=0` fsyncs every write before acknowledging it instead, which closes that window at a large throughput cost.
 - **LRU Read Cache**: A configurable LRU cache sits in front of the SSTable read path to serve hot keys from memory and avoid repeated disk seeks.
 - **Checksum Validation**: Every record carries a CRC32 checksum that is verified on read. A corrupted record is reported as an error instead of being treated as a miss, so a read never falls back to an older value and compaction never commits a merge that silently dropped records.
 - **Observability**: Prometheus metrics and Grafana dashboards are integrated via Spring Actuator, exposing WAL append latency, memtable size, and flush frequency.
@@ -44,7 +44,7 @@ Gecko is not a transactional (ACID) database. Every operation touches a single k
 | Acknowledged writes survive a process crash (`kill -9`, OOM, JVM crash). | ✅ |
 | Flush and compaction are crash-consistent. SSTable files and their directory are fsynced before the fsynced manifest commits them, and only then are the WAL segment or the old SSTables deleted. | ✅ |
 | The engine refuses to start if an SSTable listed in the manifest is missing or empty, instead of silently serving older data. | ✅ |
-| Acknowledged writes survive a power loss. | ⚠️ Up to `wal.sync.interval.ms` (200ms by default) of acknowledged writes can be lost, as with Redis's `appendfsync everysec`. |
+| Acknowledged writes survive a power loss. | ⚠️ Up to `wal.sync.interval.ms` (200ms by default) of acknowledged writes can be lost, as with Redis's `appendfsync everysec`. With `wal.sync.interval.ms=0` every write is fsynced before it is acknowledged. |
 | Multi-key writes are all-or-nothing. | ❌ There are no transactions. `/bulk` writes keys one at a time and reports any keys that failed. |
 
 Known issues still open:
@@ -95,7 +95,7 @@ All knobs are managed in `src/main/resources/application.properties`:
 | `wal.directory`            | Directory for WAL segments                                      | `./wal_data`      |
 | `sst.directory`            | Directory for SSTables and Manifest                             | `./sst`           |
 | `memtable.flsuh.threshold` | Memtable size in bytes before a flush is triggered              | `10485760` (10MB) |
-| `wal.sync.interval.ms`     | How often the background thread fsyncs the WAL to physical disk | `200`             |
+| `wal.sync.interval.ms`     | How often the background thread fsyncs the WAL to physical disk (`0` = fsync every write) | `200`             |
 | `read.cache.enabled`       | Enable or disable the LRU read cache                            | `true`            |
 | `read.cache.capacity`      | Maximum number of entries the LRU cache holds                   | `1000`            |
 | `compaction.threshold`     | Number of SSTables that triggers a compaction                   | `4`               |

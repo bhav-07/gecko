@@ -119,24 +119,27 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             // 5. Create a fresh WAL segment for this session
             this.activeWal = WriteAheadLog.createSegment(WAL_DIR);
 
-            // 6. Start the WAL sync background thread
-            this.walSyncExecutor = Executors.newSingleThreadScheduledExecutor();
-            this.walSyncExecutor.scheduleAtFixedRate(() -> {
-                try {
-                    WriteAheadLog currentWal;
-                    rwLock.readLock().lock();
+            // 6. Start the WAL sync background thread. An interval of 0 means every write
+            // is fsynced before it is acknowledged, so no background sync is needed.
+            if (walSyncIntervalMs > 0) {
+                this.walSyncExecutor = Executors.newSingleThreadScheduledExecutor();
+                this.walSyncExecutor.scheduleAtFixedRate(() -> {
                     try {
-                        currentWal = this.activeWal;
-                    } finally {
-                        rwLock.readLock().unlock();
+                        WriteAheadLog currentWal;
+                        rwLock.readLock().lock();
+                        try {
+                            currentWal = this.activeWal;
+                        } finally {
+                            rwLock.readLock().unlock();
+                        }
+                        if (currentWal != null) {
+                            currentWal.sync();
+                        }
+                    } catch (Exception e) {
+                        logger.error("Error during background WAL sync", e);
                     }
-                    if (currentWal != null) {
-                        currentWal.sync();
-                    }
-                } catch (Exception e) {
-                    logger.error("Error during background WAL sync", e);
-                }
-            }, walSyncIntervalMs, walSyncIntervalMs, TimeUnit.MILLISECONDS);
+                }, walSyncIntervalMs, walSyncIntervalMs, TimeUnit.MILLISECONDS);
+            }
 
             logger.info("Initialized: " + sstables.size() + " SSTables loaded");
         } catch (Exception e) {
@@ -187,6 +190,11 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         return memtable.getStats();
     }
 
+    /** wal.sync.interval.ms = 0 selects fsync-per-write mode. */
+    private boolean syncEveryWrite() {
+        return walSyncIntervalMs == 0;
+    }
+
     public void put(String key, String value) throws Exception {
 
         MemTableRecord record = new MemTableRecord(key, value);
@@ -195,7 +203,7 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         try {
             Timer.Sample sample = Timer.start(meterRegistry);
             try {
-                activeWal.appendWALOperation(Operation.PUT, record);
+                activeWal.appendWALOperation(Operation.PUT, record, syncEveryWrite());
             } finally {
                 sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
             }
@@ -413,7 +421,7 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         try {
             Timer.Sample sample = Timer.start(meterRegistry);
             try {
-                activeWal.appendWALOperation(Operation.DELETE, tombstoneRecord);
+                activeWal.appendWALOperation(Operation.DELETE, tombstoneRecord, syncEveryWrite());
             } finally {
                 sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
             }
