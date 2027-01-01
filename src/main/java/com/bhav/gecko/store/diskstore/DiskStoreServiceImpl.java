@@ -4,6 +4,7 @@ import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.RejectedExecutionException;
@@ -48,6 +49,10 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
     private volatile Memtable memtable = new Memtable();
     private WriteAheadLog activeWal;
+    // Frozen segments whose last writes may not be on disk yet, oldest first. The sync
+    // thread empties this, so the sync interval also covers writes made just before a
+    // rotation, however long their flush waits in the queue.
+    private final Queue<WriteAheadLog> frozenUnsyncedWals = new ConcurrentLinkedQueue<>();
     // The first WAL append or fsync error. Once set, every write is rejected until a
     // restart. Reads are not affected.
     private final AtomicReference<Exception> walFailure = new AtomicReference<>();
@@ -184,7 +189,7 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         return walSyncIntervalMs == 0;
     }
 
-    /** Fsyncs the active segment. */
+    /** Fsyncs every frozen segment that still needs it, oldest first, then the active one. */
     private void syncWal() {
         if (walFailure.get() != null) {
             return;
@@ -196,6 +201,12 @@ public class DiskStoreServiceImpl implements DiskStoreService {
                 currentWal = this.activeWal;
             } finally {
                 rwLock.readLock().unlock();
+            }
+            // A segment frozen after the lock was released is picked up by the next run.
+            WriteAheadLog frozen;
+            while ((frozen = frozenUnsyncedWals.peek()) != null) {
+                frozen.sync();
+                frozenUnsyncedWals.remove(frozen);
             }
             currentWal.sync();
         } catch (Exception e) {
@@ -267,6 +278,9 @@ public class DiskStoreServiceImpl implements DiskStoreService {
                         // of the two. Index 0 keeps the list newest-first, so a key written in
                         // two pending memtables resolves to the newer value.
                         immutableMemtables.add(0, frozenMemtable);
+                        if (!syncEveryWrite()) {
+                            frozenUnsyncedWals.add(frozenWAL);
+                        }
 
                         this.activeWal = newWal;
                         this.memtable = new Memtable();

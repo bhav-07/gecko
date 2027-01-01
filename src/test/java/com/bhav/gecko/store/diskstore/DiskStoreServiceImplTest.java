@@ -11,14 +11,19 @@ import org.junit.jupiter.api.io.TempDir;
 import org.springframework.test.util.ReflectionTestUtils;
 
 import java.io.FileOutputStream;
+import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.ArrayList;
 import java.util.List;
+import java.util.concurrent.CopyOnWriteArrayList;
+import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.locks.ReadWriteLock;
+import java.util.function.BooleanSupplier;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -202,6 +207,63 @@ class DiskStoreServiceImplTest {
         return (WriteAheadLog) ReflectionTestUtils.getField(store, "activeWal");
     }
 
+    /** Keeps the flush thread busy, as a long compaction would, until the latch opens. */
+    private static CountDownLatch blockFlushes(DiskStoreServiceImpl store) {
+        CountDownLatch release = new CountDownLatch(1);
+        ((ExecutorService) ReflectionTestUtils.getField(store, "flushExecutor")).submit(() -> {
+            release.await();
+            return null;
+        });
+        return release;
+    }
+
+    private static boolean waitFor(BooleanSupplier condition, long timeoutMs) throws InterruptedException {
+        long deadline = System.currentTimeMillis() + timeoutMs;
+        while (!condition.getAsBoolean()) {
+            if (System.currentTimeMillis() > deadline) return false;
+            Thread.sleep(5);
+        }
+        return true;
+    }
+
+    /**
+     * Writes to a segment just before it is frozen must still reach the disk within the
+     * sync interval, even if the flush that would delete the segment is stuck in a queue.
+     */
+    @Test
+    void frozenSegmentIsFsyncedWhileItsFlushIsStillWaiting() throws Exception {
+        DiskStoreServiceImpl store = newStore(1024, 1_000_000);
+        CountDownLatch release = blockFlushes(store);
+        try {
+            List<WriteAheadLog> synced = new CopyOnWriteArrayList<>();
+            WriteAheadLog first = new WriteAheadLog(activeWal(store).getFilePath()) {
+                @Override
+                public synchronized void sync() throws IOException {
+                    super.sync();
+                    synced.add(this);
+                }
+            };
+            // Hold the sync thread off until the segment is frozen, so the background
+            // thread can only have synced it as a frozen segment.
+            ReadWriteLock rwLock = (ReadWriteLock) ReflectionTestUtils.getField(store, "rwLock");
+            rwLock.writeLock().lock();
+            try {
+                activeWal(store).close();
+                ReflectionTestUtils.setField(store, "activeWal", first);
+                store.put("big", "x".repeat(2000));
+                assertNotSame(first, activeWal(store), "the write should have rotated the segment");
+                synced.clear();
+            } finally {
+                rwLock.writeLock().unlock();
+            }
+
+            assertTrue(waitFor(() -> synced.contains(first), 5000), "the frozen segment was never fsynced");
+        } finally {
+            release.countDown();
+        }
+        shutdownAndWait(store);
+    }
+
     /** After a failed fsync the kernel may have dropped the data, so no later write can be trusted. */
     @Test
     void writesAreRejectedAfterABackgroundFsyncFailsAndReadsStillWork() throws Exception {
@@ -229,6 +291,40 @@ class DiskStoreServiceImplTest {
         restarted.put("after", "2");
         assertEquals("2", restarted.get("after").getValue());
         shutdownAndWait(restarted);
+    }
+
+    /** The active segment is healthy here, so only the engine can know that writes were lost. */
+    @Test
+    void writesAreRejectedAfterAFrozenSegmentFailsToFsync() throws Exception {
+        DiskStoreServiceImpl store = newStore(1024, 1_000_000);
+        CountDownLatch release = blockFlushes(store);
+        try {
+            ReadWriteLock rwLock = (ReadWriteLock) ReflectionTestUtils.getField(store, "rwLock");
+            rwLock.writeLock().lock();      // keeps the sync thread away until the segment is frozen
+            try {
+                WriteAheadLog frozen = activeWal(store);
+                store.put("big", "x".repeat(2000));
+                assertNotSame(frozen, activeWal(store), "the write should have rotated the segment");
+                ((FileOutputStream) ReflectionTestUtils.getField(frozen, "fileStream")).close();
+            } finally {
+                rwLock.writeLock().unlock();
+            }
+
+            assertTrue(waitFor(() -> {
+                try {
+                    store.put("small", "1");
+                    return false;
+                } catch (StorageException e) {
+                    return true;
+                } catch (Exception e) {
+                    throw new AssertionError(e);
+                }
+            }, 5000), "writes were still accepted after the fsync failed");
+            assertEquals(2000, store.get("big").getValue().length());
+        } finally {
+            release.countDown();
+        }
+        shutdownAndWait(store);
     }
 
     /** A flush deletes segments while the sync thread may still hold them. That is not a disk failure. */
