@@ -87,7 +87,44 @@ public class SSTable {
         table.initTableFiles(sstDir);
         table.sparseKeys = loadSparseIndexFile(table.indexFile);
         table.bloomFilter.loadFromFile(0);
+        table.loadKeyRange();
         return table;
+    }
+
+    /**
+     * Restores minKey and maxKey. The sparse index always holds the first key, and the last
+     * key is at most SPARSE_INDEX_SAMPLE_SIZE records after the last indexed one.
+     */
+    private void loadKeyRange() throws IOException {
+        if (sparseKeys.isEmpty()) {
+            throw new IOException("SSTable index has no entries: sst_" + sstCounter);
+        }
+        minKey = sparseKeys.getFirst().getKey();
+
+        long offset = sparseKeys.getLast().getOffsetInbytes();
+        long length = dataFile.length();
+        while (offset < length) {
+            dataFile.seek(offset);
+            byte[] headerBytes = new byte[Header.HEADER_SIZE];
+            dataFile.readFully(headerBytes);
+            Header header = new Header();
+            try {
+                header.decodeHeader(headerBytes);
+            } catch (Exception e) {
+                throw new IOException("Corrupt record header in sst_" + sstCounter, e);
+            }
+            long next = offset + Header.HEADER_SIZE + header.getKeySize() + (long) header.getValueSize();
+            if (header.getKeySize() < 0 || header.getValueSize() < 0 || next > length) {
+                throw new IOException("SSTable data file is truncated or damaged: sst_" + sstCounter);
+            }
+            byte[] key = new byte[header.getKeySize()];
+            dataFile.readFully(key);
+            maxKey = new String(key);
+            offset = next;
+        }
+        if (maxKey == null) {
+            throw new IOException("SSTable data file is truncated: sst_" + sstCounter);
+        }
     }
 
     public MemTableRecord search(String key) throws Exception {
@@ -217,7 +254,7 @@ public class SSTable {
         table.minKey = sortedEntries.getFirst().getKey();
         table.maxKey = sortedEntries.getLast().getKey();
 
-        // Every 1000th key will be put into the sparse index
+        // Every SPARSE_INDEX_SAMPLE_SIZE-th key goes into the sparse index
         for (int i = 0; i < sortedEntries.size(); i++) {
             MemTableRecord record = sortedEntries.get(i);
             table.sizeInBytes += record.getRecordSize();

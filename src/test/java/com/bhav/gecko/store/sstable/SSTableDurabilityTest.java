@@ -110,4 +110,28 @@ class SSTableDurabilityTest {
                 "compaction must fail rather than commit a merge that silently lost records");
         loaded.close();
     }
+
+    @Test
+    void loadRestoresTheKeyRange() throws Exception {
+        for (int n : new int[] { 1, 4, 5, 11 }) {     // around the sparse index interval of 4
+            List<MemTableRecord> entries = new ArrayList<>();
+            for (int i = 0; i < n; i++) {
+                entries.add(new MemTableRecord(String.format("k%02d", i), "v" + i));
+            }
+            SSTable written = SSTable.initSSTableOnDisk(entries, tempDir.toString());
+            written.close();
+
+            SSTable loaded = SSTable.loadFromDisk(tempDir.toString(), written.getSstCounter());
+            assertEquals("k00", loaded.getMinKey());
+            assertEquals(String.format("k%02d", n - 1), loaded.getMaxKey());
+            loaded.close();
+        }
+    }
+
+    @Test
+    void recordTimestampIsInMilliseconds() {
+        long before = System.currentTimeMillis();
+        long timestamp = new MemTableRecord("k", "v").getTimestamp();
+        assertTrue(timestamp >= before && timestamp <= System.currentTimeMillis(), "got " + timestamp);
+    }
 }

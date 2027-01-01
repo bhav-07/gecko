@@ -4,12 +4,15 @@ import com.bhav.gecko.store.memtable.Header;
 import com.bhav.gecko.store.memtable.MemTableRecord;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
+import org.springframework.test.util.ReflectionTestUtils;
 
-import java.io.IOException;
+import java.io.FileOutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.nio.file.StandardOpenOption;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 
 import static org.junit.jupiter.api.Assertions.*;
 
@@ -200,12 +203,56 @@ public class WriteAheadLogTest {
         readWal.close();
 
         // We expect record1 to be read successfully.
-        // record2 will fail the checksum validation, so it's skipped.
-        // record3 should be read successfully after record2 is skipped.
-        assertEquals(2, entries.size());
+        // record2 fails its checksum, and replay stops there: its length may be what got
+        // damaged, so nothing after it can be trusted to start on a record boundary.
+        assertEquals(1, entries.size());
         assertEquals("key1", entries.get(0).getRecord().getKey());
-        assertEquals("key3", entries.get(1).getRecord().getKey());
         
-        System.out.println("✅ Passed Scenario: Data Corruption - Checksum Mismatch caught and corrupted record safely skipped");
+        System.out.println("✅ Passed Scenario: Data Corruption - Checksum Mismatch stops replay at the damaged record");
+    }
+
+    /** Two segments in one millisecond used to share a file, so flushing one deleted the other. */
+    @Test
+    void segmentsNeverShareAFile() throws Exception {
+        Set<String> paths = new HashSet<>();
+        for (int i = 0; i < 200; i++) {
+            WriteAheadLog wal = WriteAheadLog.createSegment(tempDir.toString());
+            wal.close();
+            assertTrue(paths.add(wal.getFilePath()), "segment reused " + wal.getFilePath());
+        }
+    }
+
+    /** Replay order is the number in the filename, so it must not depend on the clock. */
+    @Test
+    void newSegmentSortsAfterExistingOnesEvenIfTheClockWentBackwards() throws Exception {
+        long fromTheFuture = System.currentTimeMillis() + 3_600_000;
+        Files.createFile(tempDir.resolve("wal_" + fromTheFuture + ".log"));
+
+        WriteAheadLog wal = WriteAheadLog.createSegment(tempDir.toString());
+        wal.close();
+
+        String name = Path.of(wal.getFilePath()).getFileName().toString();
+        long number = Long.parseLong(name.replace("wal_", "").replace(".log", ""));
+        assertTrue(number > fromTheFuture, name + " would be replayed before older data");
+    }
+
+    /**
+     * A failed append can leave part of a record behind. Anything written after it is
+     * unreadable on replay, so the segment must refuse further writes.
+     */
+    @Test
+    void segmentRejectsWritesAfterAFailedAppend() throws Exception {
+        WriteAheadLog wal = new WriteAheadLog(tempDir.resolve("wal_1.log").toString());
+        FileOutputStream healthy = (FileOutputStream) ReflectionTestUtils.getField(wal, "fileStream");
+
+        FileOutputStream broken = new FileOutputStream(tempDir.resolve("broken").toFile());
+        broken.close();
+        ReflectionTestUtils.setField(wal, "fileStream", broken);
+        assertThrows(Exception.class, () -> wal.appendWALOperation(Operation.PUT, new MemTableRecord("a", "1")));
+
+        // The disk "recovers", but the segment must stay failed.
+        ReflectionTestUtils.setField(wal, "fileStream", healthy);
+        assertThrows(Exception.class, () -> wal.appendWALOperation(Operation.PUT, new MemTableRecord("b", "2")));
+        wal.close();
     }
 }

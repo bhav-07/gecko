@@ -1,14 +1,17 @@
 package com.bhav.gecko.store.diskstore;
 
-import java.io.File;
 import java.io.IOException;
+import java.nio.file.Files;
+import java.nio.file.Path;
 import java.util.*;
+import java.util.concurrent.ConcurrentLinkedQueue;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
-import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.ReadWriteLock;
 import java.util.concurrent.locks.ReentrantReadWriteLock;
 
@@ -46,14 +49,23 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
     private volatile Memtable memtable = new Memtable();
     private WriteAheadLog activeWal;
+    // Frozen segments whose last writes may not be on disk yet, oldest first. The sync
+    // thread empties this, so the sync interval also covers writes made just before a
+    // rotation, however long their flush waits in the queue.
+    private final Queue<WriteAheadLog> frozenUnsyncedWals = new ConcurrentLinkedQueue<>();
+    // The first WAL append or fsync error. Once set, every write is rejected until a
+    // restart. Reads are not affected.
+    private final AtomicReference<Exception> walFailure = new AtomicReference<>();
     private Manifest manifest;
     private static final Log logger = LogFactory.getLog(DiskStoreServiceImpl.class);
     private final List<Memtable> immutableMemtables = new CopyOnWriteArrayList<>();
+    // Runs every flush AND every compaction, one at a time, in submission order. Only
+    // this thread adds SSTables, so a merged SSTable can never be created while a newer
+    // flush is in progress, and SSTable ids always increase with the age of their data.
     private final ExecutorService flushExecutor = Executors.newSingleThreadExecutor();
     private final List<SSTable> sstables = new CopyOnWriteArrayList<>();
     private final Object flushLock = new Object();
     private final Object compactionLock = new Object();
-    private final ExecutorService compactionExecutor = Executors.newSingleThreadExecutor();
     private final ReadWriteLock rwLock = new ReentrantReadWriteLock();
     private ReadCache readCache;
     private CompactionEngine compactionEngine;
@@ -69,7 +81,9 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
     private ScheduledExecutorService walSyncExecutor;
 
-    @Value("${memtable.flsuh.threshold}")
+    // The misspelled name came first and may still be passed in from outside, so it wins
+    // if it is set. Only the correct name is in application.properties.
+    @Value("${memtable.flsuh.threshold:${memtable.flush.threshold}}")
     private int MEMTABLE_FLUSH_THRESHOLD;
 
     @Value("${read.cache.enabled:true}")
@@ -115,24 +129,13 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             // 5. Create a fresh WAL segment for this session
             this.activeWal = WriteAheadLog.createSegment(WAL_DIR);
 
-            // 6. Start the WAL sync background thread
-            this.walSyncExecutor = Executors.newSingleThreadScheduledExecutor();
-            this.walSyncExecutor.scheduleAtFixedRate(() -> {
-                try {
-                    WriteAheadLog currentWal;
-                    rwLock.readLock().lock();
-                    try {
-                        currentWal = this.activeWal;
-                    } finally {
-                        rwLock.readLock().unlock();
-                    }
-                    if (currentWal != null) {
-                        currentWal.sync();
-                    }
-                } catch (Exception e) {
-                    logger.error("Error during background WAL sync", e);
-                }
-            }, walSyncIntervalMs, walSyncIntervalMs, TimeUnit.MILLISECONDS);
+            // 6. Start the WAL sync background thread. An interval of 0 means every write
+            // is fsynced before it is acknowledged, so no background sync is needed.
+            if (walSyncIntervalMs > 0) {
+                this.walSyncExecutor = Executors.newSingleThreadScheduledExecutor();
+                this.walSyncExecutor.scheduleAtFixedRate(
+                        this::syncWal, walSyncIntervalMs, walSyncIntervalMs, TimeUnit.MILLISECONDS);
+            }
 
             logger.info("Initialized: " + sstables.size() + " SSTables loaded");
         } catch (Exception e) {
@@ -183,18 +186,69 @@ public class DiskStoreServiceImpl implements DiskStoreService {
         return memtable.getStats();
     }
 
+    /** wal.sync.interval.ms = 0 selects fsync-per-write mode. */
+    private boolean syncEveryWrite() {
+        return walSyncIntervalMs == 0;
+    }
+
+    /** Fsyncs every frozen segment that still needs it, oldest first, then the active one. */
+    private void syncWal() {
+        if (walFailure.get() != null) {
+            return;
+        }
+        try {
+            WriteAheadLog currentWal;
+            rwLock.readLock().lock();
+            try {
+                currentWal = this.activeWal;
+            } finally {
+                rwLock.readLock().unlock();
+            }
+            // A segment frozen after the lock was released is picked up by the next run.
+            WriteAheadLog frozen;
+            while ((frozen = frozenUnsyncedWals.peek()) != null) {
+                frozen.sync();
+                frozenUnsyncedWals.remove(frozen);
+            }
+            currentWal.sync();
+        } catch (Exception e) {
+            failWrites(e);
+        }
+    }
+
+    private void failWrites(Exception cause) {
+        // No lock here: a writer calls this holding the read lock, and a rotation holds
+        // flushLock while it waits for the write lock, so taking flushLock could deadlock.
+        if (walFailure.compareAndSet(null, cause)) {
+            logger.error("WAL write or fsync failed. Rejecting all writes until a restart; reads still work.", cause);
+        }
+    }
+
+    /** Appends to the active segment. Callers must hold the read lock. */
+    private void appendToWal(Operation op, MemTableRecord record) {
+        Exception earlier = walFailure.get();
+        if (earlier != null) {
+            throw new StorageException("Writes are disabled until a restart because the WAL failed: "
+                    + earlier.getMessage(), earlier);
+        }
+        Timer.Sample sample = Timer.start(meterRegistry);
+        try {
+            activeWal.appendWALOperation(op, record, syncEveryWrite());
+        } catch (Exception e) {
+            failWrites(e);
+            throw new StorageException("Failed to write to the WAL: " + e.getMessage(), e);
+        } finally {
+            sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
+        }
+    }
+
     public void put(String key, String value) throws Exception {
 
         MemTableRecord record = new MemTableRecord(key, value);
 
         rwLock.readLock().lock();
         try {
-            Timer.Sample sample = Timer.start(meterRegistry);
-            try {
-                activeWal.appendWALOperation(Operation.PUT, record);
-            } finally {
-                sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
-            }
+            appendToWal(Operation.PUT, record);
             memtable.put(key, record);
             readCache.invalidate(key);
         } finally {
@@ -209,8 +263,6 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             synchronized (flushLock) {
                 if (memtable.getSizeInBytes() >= MEMTABLE_FLUSH_THRESHOLD) {
                     logger.warn("Flush threshold exceeded (Size: " + memtable.getSizeInBytes() + " bytes) - initiating flush");
-                    logger.info(memtable.toString());
-                    
                     rwLock.writeLock().lock();
                     WriteAheadLog frozenWAL;
                     Memtable frozenMemtable;
@@ -226,6 +278,9 @@ public class DiskStoreServiceImpl implements DiskStoreService {
                         // of the two. Index 0 keeps the list newest-first, so a key written in
                         // two pending memtables resolves to the newer value.
                         immutableMemtables.add(0, frozenMemtable);
+                        if (!syncEveryWrite()) {
+                            frozenUnsyncedWals.add(frozenWAL);
+                        }
 
                         this.activeWal = newWal;
                         this.memtable = new Memtable();
@@ -278,14 +333,23 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
             logger.info("Flush complete: sst_" + sst.getSstCounter());
 
-            // 6. Check if compaction should run. Submit a task to the compaction executor.
-            // The snapshot is taken INSIDE the task so it reflects the most up-to-date
-            // state of the list when the task actually starts running. If a previous
-            // compaction just finished, this task will see the new merged SSTable.
-            compactionExecutor.submit(() -> {
-                List<SSTable> currentSnapshot = new ArrayList<>(sstables);
-                compactionEngine.maybeCompact(currentSnapshot, this::swapSSTables);
-            });
+            // 6. Check if compaction should run, on this same single-threaded executor.
+            // Running it here rather than on a separate thread is what keeps SSTables in
+            // age order: while a compaction runs, no flush can publish a newer SSTable,
+            // so the merged table's id is higher than everything it replaces and lower
+            // than anything flushed later. (With a separate compaction thread, a flush
+            // finishing mid-merge got a lower id than the merged table holding older
+            // data, and the old values won.) The cost: flushes queue behind a compaction,
+            // so frozen memtables wait in memory while it runs.
+            // The snapshot is taken inside the task, after every earlier flush finished.
+            try {
+                flushExecutor.submit(() -> {
+                    List<SSTable> currentSnapshot = new ArrayList<>(sstables);
+                    compactionEngine.maybeCompact(currentSnapshot, this::swapSSTables);
+                });
+            } catch (RejectedExecutionException e) {
+                // Shutting down: skip compaction. The flush itself is complete.
+            }
 
         } catch (Exception e) {
             // segmentWAL stays on disk — recoverable after crash
@@ -398,12 +462,7 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
         rwLock.readLock().lock();
         try {
-            Timer.Sample sample = Timer.start(meterRegistry);
-            try {
-                activeWal.appendWALOperation(Operation.DELETE, tombstoneRecord);
-            } finally {
-                sample.stop(meterRegistry.timer("gecko.wal.append.latency"));
-            }
+            appendToWal(Operation.DELETE, tombstoneRecord);
             memtable.delete(key, tombstoneRecord);
             readCache.invalidate(key);
         } finally {
@@ -414,22 +473,22 @@ public class DiskStoreServiceImpl implements DiskStoreService {
     }
 
     public void recoverFromWAL() throws Exception {
-        File walDir = new File(WAL_DIR);
-        if (!walDir.exists())
+        List<Path> segments = WriteAheadLog.listSegments(WAL_DIR);
+        if (segments.isEmpty())
             return;
-        File[] segments = walDir.listFiles((d, name) -> name.startsWith("wal_") && name.endsWith(".log"));
-        if (segments == null || segments.length == 0)
-            return;
-        // Sort by timestamp embedded in filename
-        Arrays.sort(segments,
-                Comparator.comparingLong(f -> Long.parseLong(f.getName().replace("wal_", "").replace(".log", ""))));
-        for (File segment : segments) {
-            WriteAheadLog wal = new WriteAheadLog(segment.getAbsolutePath());
-            List<WALEntry> entries = wal.readAllEntries();
-            for (WALEntry entry : entries) {
+        Set<Path> damaged = new HashSet<>();
+        for (Path segment : segments) {
+            WriteAheadLog wal = new WriteAheadLog(segment.toString());
+            WriteAheadLog.Replay replay = wal.replay();
+            wal.close();
+            for (WALEntry entry : replay.entries()) {
                 applyWALEntry(entry);
             }
-            wal.close();
+            // Later segments are still replayed. They only hold newer writes, so applying
+            // them can't bring back an older value.
+            if (replay.damage() != null) {
+                damaged.add(segment);
+            }
         }
 
         // 1. If we recovered any data, flush it immediately to an SSTable
@@ -444,13 +503,21 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             this.memtable = new Memtable();
         }
 
-        // 2. Now that data is safely on disk (or memtable was empty), delete all old WAL segments
-        for (File segment : segments) {
-            if (!segment.delete()) {
-                logger.warn("Failed to delete recovered WAL segment: " + segment.getName());
+        // 2. Now that data is safely on disk (or memtable was empty), remove the old segments.
+        // A damaged one is kept, since it may hold the only copy of what couldn't be read.
+        for (Path segment : segments) {
+            if (damaged.contains(segment)) {
+                logger.error("Kept a damaged WAL segment for inspection: "
+                        + WriteAheadLog.keepDamagedSegment(segment));
+                continue;
+            }
+            try {
+                Files.delete(segment);
+            } catch (IOException e) {
+                logger.warn("Failed to delete recovered WAL segment: " + segment, e);
             }
         }
-        logger.info("WAL recovery complete. Cleaned up " + segments.length + " segments.");
+        logger.info("WAL recovery complete. Replayed " + segments.size() + " segments.");
     }
 
     private void applyWALEntry(WALEntry entry) throws Exception {
@@ -477,10 +544,9 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             walSyncExecutor.shutdown();
         }
         flushExecutor.shutdown();
-        compactionExecutor.shutdown();
         try {
             if (activeWal != null) {
-                activeWal.sync();
+                syncWal();
                 activeWal.close();
             }
         } catch (Exception e) {

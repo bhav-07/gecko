@@ -25,11 +25,11 @@ Benchmarked at **80,000+ writes/second** on consumer hardware under concurrent l
 - **Synchronized WAL Appends**: WAL writes are `synchronized` to prevent two concurrent requests from interleaving their bytes into the same log entry, which would corrupt the WAL on recovery.
 - **Flush Hand-off**: The frozen memtable is published to the read path, newest first, inside the same write lock that swaps in the new memtable, so a read never misses a key that is in the middle of being flushed.
 - **Serialized SSTable Reads**: Lookups and the compaction iterator share each SSTable's file handle under a lock, and the iterator tracks its own read position, so concurrent reads can't move each other's file pointer.
-- **Compaction Snapshot Isolation**: Compaction tasks take a snapshot of the SSTable list inside the executor thread, preventing stale snapshots from causing incorrect merges when multiple compaction tasks queue up.
+- **Ordered Flush and Compaction**: Flushes and compactions run one at a time on the same background thread, and each compaction takes its snapshot of the SSTable list when it starts. No flush can publish a newer SSTable in the middle of a merge, so the merged SSTable always sits behind newer data and an older value can never win. The trade-off is that flushes wait while a compaction runs, and their memtables stay in memory until then.
 
 ### Durability & Performance
 
-- **Asynchronous WAL Sync**: Rather than forcing a physical disk flush (`fsync`) on every single write, a background scheduled thread syncs the WAL to disk every `wal.sync.interval.ms` milliseconds (200ms in the shipped config). This is the same strategy as Redis's `appendfsync everysec`. In the event of a complete power failure, writes acknowledged within the last sync interval are at risk.
+- **Asynchronous WAL Sync**: Rather than forcing a physical disk flush (`fsync`) on every single write, a background scheduled thread syncs the WAL to disk every `wal.sync.interval.ms` milliseconds (200ms in the shipped config). This is the same strategy as Redis's `appendfsync everysec`. In the event of a complete power failure, writes acknowledged within the last sync interval are at risk. Segments waiting to be flushed are synced on the same schedule as the active one. Setting `wal.sync.interval.ms=0` fsyncs every write before acknowledging it instead, which closes that window at a large throughput cost.
 - **LRU Read Cache**: A configurable LRU cache sits in front of the SSTable read path to serve hot keys from memory and avoid repeated disk seeks.
 - **Checksum Validation**: Every record carries a CRC32 checksum that is verified on read. A corrupted record is reported as an error instead of being treated as a miss, so a read never falls back to an older value and compaction never commits a merge that silently dropped records.
 - **Observability**: Prometheus metrics and Grafana dashboards are integrated via Spring Actuator, exposing WAL append latency, memtable size, and flush frequency.
@@ -43,13 +43,14 @@ Gecko is not a transactional (ACID) database. Every operation touches a single k
 | A single put or delete is atomic. A torn WAL record is detected by its length and CRC32 and discarded on replay. | ✅ |
 | Acknowledged writes survive a process crash (`kill -9`, OOM, JVM crash). | ✅ |
 | Flush and compaction are crash-consistent. SSTable files and their directory are fsynced before the fsynced manifest commits them, and only then are the WAL segment or the old SSTables deleted. | ✅ |
-| The engine refuses to start if an SSTable listed in the manifest is missing or empty, instead of silently serving older data. | ✅ |
-| Acknowledged writes survive a power loss. | ⚠️ Up to `wal.sync.interval.ms` (200ms by default) of acknowledged writes can be lost, as with Redis's `appendfsync everysec`. |
+| The engine refuses to start if an SSTable listed in the manifest is missing or empty, or if the manifest itself is damaged, instead of silently serving older data. An unfinished last line left by a crash is removed. | ✅ |
+| Acknowledged writes survive a power loss. | ⚠️ Up to `wal.sync.interval.ms` (200ms by default) of acknowledged writes can be lost, as with Redis's `appendfsync everysec`. With `wal.sync.interval.ms=0` every write is fsynced before it is acknowledged. |
+| Writes stop after a WAL write or fsync error. | ✅ Every later write is rejected until a restart, because the failed data may already be gone. Reads keep working. |
+| WAL replay never reads past a damaged record. | ✅ Replay of that segment stops there and the file is kept as `wal_<n>.log.corrupt`. Later segments still replay. |
 | Multi-key writes are all-or-nothing. | ❌ There are no transactions. `/bulk` writes keys one at a time and reports any keys that failed. |
 
 Known issues still open:
 
-- A compaction that overlaps a flush can order the merged SSTable ahead of newer data, so an older value can win.
 - Two concurrent writes to the same key can reach the WAL and the memtable in different orders, so the value can change after a restart.
 - Compaction can close an SSTable while a read is still using it, which returns an error for that read.
 
@@ -95,8 +96,8 @@ All knobs are managed in `src/main/resources/application.properties`:
 | -------------------------- | --------------------------------------------------------------- | ----------------- |
 | `wal.directory`            | Directory for WAL segments                                      | `./wal_data`      |
 | `sst.directory`            | Directory for SSTables and Manifest                             | `./sst`           |
-| `memtable.flsuh.threshold` | Memtable size in bytes before a flush is triggered              | `10485760` (10MB) |
-| `wal.sync.interval.ms`     | How often the background thread fsyncs the WAL to physical disk | `200`             |
+| `memtable.flush.threshold` | Memtable size in bytes before a flush is triggered. The old misspelling `memtable.flsuh.threshold` still works and wins if both are set. | `10485760` (10MB) |
+| `wal.sync.interval.ms`     | How often the background thread fsyncs the WAL to physical disk (`0` = fsync every write) | `200`             |
 | `read.cache.enabled`       | Enable or disable the LRU read cache                            | `true`            |
 | `read.cache.capacity`      | Maximum number of entries the LRU cache holds                   | `1000`            |
 | `compaction.threshold`     | Number of SSTables that triggers a compaction                   | `4`               |
