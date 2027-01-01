@@ -38,9 +38,7 @@ class DiskStoreServiceImplTest {
     private static void shutdownAndWait(DiskStoreServiceImpl store) throws InterruptedException {
         store.cleanup();
         ExecutorService flush = (ExecutorService) ReflectionTestUtils.getField(store, "flushExecutor");
-        ExecutorService compaction = (ExecutorService) ReflectionTestUtils.getField(store, "compactionExecutor");
         assertTrue(flush.awaitTermination(60, TimeUnit.SECONDS));
-        assertTrue(compaction.awaitTermination(60, TimeUnit.SECONDS));
     }
 
     /**
@@ -94,6 +92,69 @@ class DiskStoreServiceImplTest {
 
         // Restart on the same directories: every key must still have its last value.
         DiskStoreServiceImpl restarted = newStore(flushThreshold, 1_000_000);
+        for (int t = 0; t < threads; t++) {
+            for (int k = 0; k < keysPerThread; k++) {
+                assertEquals(last, restarted.get("t" + t + "-k" + k).getValue());
+            }
+        }
+        shutdownAndWait(restarted);
+    }
+
+    /** Waits until no flush or compaction is queued or running (they share one executor). */
+    private static void quiesce(DiskStoreServiceImpl store) throws Exception {
+        List<?> pending = (List<?>) ReflectionTestUtils.getField(store, "immutableMemtables");
+        while (!pending.isEmpty()) {
+            Thread.sleep(5);
+        }
+        ExecutorService ex = (ExecutorService) ReflectionTestUtils.getField(store, "flushExecutor");
+        for (int i = 0; i < 2; i++) {
+            ex.submit(() -> { }).get(60, TimeUnit.SECONDS);
+        }
+    }
+
+    /**
+     * Regression test for C1. With a tiny memtable and compaction every 4 SSTables,
+     * flushes and full-database compactions happen constantly. When compaction ran on
+     * its own thread, a flush finishing during a merge got a lower SSTable id than the
+     * merged table, so the merged table's older values shadowed the newer flush.
+     * Reads only happen after writers stop, so this checks ordering alone.
+     */
+    @Test
+    void newestValueWinsWhenCompactionsAndFlushesInterleave() throws Exception {
+        int threads = 4, keysPerThread = 200, rounds = 60;
+        DiskStoreServiceImpl store = newStore(2048, 4);
+
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Future<?>> futures = new ArrayList<>();
+        for (int t = 0; t < threads; t++) {
+            final int tid = t;
+            futures.add(pool.submit(() -> {
+                for (int r = 0; r < rounds; r++) {
+                    for (int k = 0; k < keysPerThread; k++) {
+                        store.put("t" + tid + "-k" + k, "r" + r);
+                    }
+                }
+                return null;
+            }));
+        }
+        for (Future<?> f : futures) {
+            f.get(120, TimeUnit.SECONDS);
+        }
+        pool.shutdown();
+        quiesce(store);
+
+        String last = "r" + (rounds - 1);
+        int stale = 0;
+        for (int t = 0; t < threads; t++) {
+            for (int k = 0; k < keysPerThread; k++) {
+                if (!last.equals(store.get("t" + t + "-k" + k).getValue())) stale++;
+            }
+        }
+        assertEquals(0, stale, "keys returning an older value than the last write");
+        shutdownAndWait(store);
+
+        // The manifest must restore the same, correct order after a restart.
+        DiskStoreServiceImpl restarted = newStore(2048, 4);
         for (int t = 0; t < threads; t++) {
             for (int k = 0; k < keysPerThread; k++) {
                 assertEquals(last, restarted.get("t" + t + "-k" + k).getValue());

@@ -6,6 +6,7 @@ import java.nio.file.Path;
 import java.util.*;
 import java.util.concurrent.CopyOnWriteArrayList;
 import java.util.concurrent.ExecutorService;
+import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -50,11 +51,13 @@ public class DiskStoreServiceImpl implements DiskStoreService {
     private Manifest manifest;
     private static final Log logger = LogFactory.getLog(DiskStoreServiceImpl.class);
     private final List<Memtable> immutableMemtables = new CopyOnWriteArrayList<>();
+    // Runs every flush AND every compaction, one at a time, in submission order. Only
+    // this thread adds SSTables, so a merged SSTable can never be created while a newer
+    // flush is in progress, and SSTable ids always increase with the age of their data.
     private final ExecutorService flushExecutor = Executors.newSingleThreadExecutor();
     private final List<SSTable> sstables = new CopyOnWriteArrayList<>();
     private final Object flushLock = new Object();
     private final Object compactionLock = new Object();
-    private final ExecutorService compactionExecutor = Executors.newSingleThreadExecutor();
     private final ReadWriteLock rwLock = new ReentrantReadWriteLock();
     private ReadCache readCache;
     private CompactionEngine compactionEngine;
@@ -279,14 +282,23 @@ public class DiskStoreServiceImpl implements DiskStoreService {
 
             logger.info("Flush complete: sst_" + sst.getSstCounter());
 
-            // 6. Check if compaction should run. Submit a task to the compaction executor.
-            // The snapshot is taken INSIDE the task so it reflects the most up-to-date
-            // state of the list when the task actually starts running. If a previous
-            // compaction just finished, this task will see the new merged SSTable.
-            compactionExecutor.submit(() -> {
-                List<SSTable> currentSnapshot = new ArrayList<>(sstables);
-                compactionEngine.maybeCompact(currentSnapshot, this::swapSSTables);
-            });
+            // 6. Check if compaction should run, on this same single-threaded executor.
+            // Running it here rather than on a separate thread is what keeps SSTables in
+            // age order: while a compaction runs, no flush can publish a newer SSTable,
+            // so the merged table's id is higher than everything it replaces and lower
+            // than anything flushed later. (With a separate compaction thread, a flush
+            // finishing mid-merge got a lower id than the merged table holding older
+            // data, and the old values won.) The cost: flushes queue behind a compaction,
+            // so frozen memtables wait in memory while it runs.
+            // The snapshot is taken inside the task, after every earlier flush finished.
+            try {
+                flushExecutor.submit(() -> {
+                    List<SSTable> currentSnapshot = new ArrayList<>(sstables);
+                    compactionEngine.maybeCompact(currentSnapshot, this::swapSSTables);
+                });
+            } catch (RejectedExecutionException e) {
+                // Shutting down: skip compaction. The flush itself is complete.
+            }
 
         } catch (Exception e) {
             // segmentWAL stays on disk — recoverable after crash
@@ -474,7 +486,6 @@ public class DiskStoreServiceImpl implements DiskStoreService {
             walSyncExecutor.shutdown();
         }
         flushExecutor.shutdown();
-        compactionExecutor.shutdown();
         try {
             if (activeWal != null) {
                 activeWal.sync();

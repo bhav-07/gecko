@@ -25,7 +25,7 @@ Benchmarked at **80,000+ writes/second** on consumer hardware under concurrent l
 - **Synchronized WAL Appends**: WAL writes are `synchronized` to prevent two concurrent requests from interleaving their bytes into the same log entry, which would corrupt the WAL on recovery.
 - **Flush Hand-off**: The frozen memtable is published to the read path, newest first, inside the same write lock that swaps in the new memtable, so a read never misses a key that is in the middle of being flushed.
 - **Serialized SSTable Reads**: Lookups and the compaction iterator share each SSTable's file handle under a lock, and the iterator tracks its own read position, so concurrent reads can't move each other's file pointer.
-- **Compaction Snapshot Isolation**: Compaction tasks take a snapshot of the SSTable list inside the executor thread, preventing stale snapshots from causing incorrect merges when multiple compaction tasks queue up.
+- **Ordered Flush and Compaction**: Flushes and compactions run one at a time on the same background thread, and each compaction takes its snapshot of the SSTable list when it starts. No flush can publish a newer SSTable in the middle of a merge, so the merged SSTable always sits behind newer data and an older value can never win. The trade-off is that flushes wait while a compaction runs, and their memtables stay in memory until then.
 
 ### Durability & Performance
 
@@ -49,7 +49,6 @@ Gecko is not a transactional (ACID) database. Every operation touches a single k
 
 Known issues still open:
 
-- A compaction that overlaps a flush can order the merged SSTable ahead of newer data, so an older value can win.
 - Two concurrent writes to the same key can reach the WAL and the memtable in different orders, so the value can change after a restart.
 - Compaction can close an SSTable while a read is still using it, which returns an error for that read.
 
